@@ -34,6 +34,7 @@ pub fn run() -> i32 {
     fallos += caso_origen_dentro_del_destino(&base);
     fallos += caso_enlace_original(&base);
     fallos += caso_enlace_interno(&base);
+    fallos += caso_volver_atras(&base);
 
     let _ = std::fs::remove_dir_all(&base);
 
@@ -423,6 +424,78 @@ fn almacen_destino(destino: &Path) -> std::path::PathBuf {
         .join("public")
 }
 
+fn caso_volver_atras(base: &Path) -> u32 {
+    println!("\n-- Caso 8: VOLVER ATRAS (deshacer el movimiento) --");
+    let origen = base.join("c8_origen");
+    let destino = base.join("c8_destino"); // no existe: la creara el movimiento
+    std::fs::create_dir_all(origen.join("sub")).unwrap();
+    std::fs::write(origen.join("uno.txt"), b"archivo uno").unwrap();
+    std::fs::write(origen.join("sub").join("dos.bin"), vec![5u8; 4000]).unwrap();
+
+    let mut s = Settings::default();
+    s.mode = Mode::Mover;
+    s.verify = Verify::Sha256;
+    s.conflict = Conflict::Sobrescribir;
+    s.force_copy = true;
+    s.link_back = false;
+
+    // 1) El movimiento normal
+    let (plan, shared) = analizar(&origen, &destino, &s);
+    ejecutar(plan.clone(), s.clone(), shared.clone());
+
+    let mut fallos = 0;
+    let st = shared.snapshot();
+    fallos += comprobar(st.failed == 0, "el movimiento salio bien");
+    fallos += comprobar(
+        destino.join("uno.txt").exists() && destino.join("sub").join("dos.bin").exists(),
+        "los dos archivos estan en el destino",
+    );
+    fallos += comprobar(
+        plan.destino_raiz_nuevo && plan.bases_nuevas.first().copied().unwrap_or(false),
+        "quedo apuntado que las carpetas del destino las creamos nosotros",
+    );
+
+    // 2) Se sabe que la carpeta se movio entera
+    let statuses = shared.status.read().unwrap().clone();
+    let completas = plan::fuentes_completadas(&plan, &statuses);
+    fallos += comprobar(completas.len() == 1, "el analisis sabe que la carpeta se movio entera");
+
+    // 3) Volver atras
+    let (entradas, avisos) = plan::plan_de_vuelta(&plan, &statuses);
+    fallos += comprobar(
+        entradas.len() == 2 && avisos.is_empty(),
+        &format!("hay 2 archivos que devolver ({} avisos)", avisos.len()),
+    );
+
+    let mut vuelta = plan::Plan::default();
+    vuelta.dest_root = destino.clone();
+    vuelta.bases = plan.bases.clone();
+    vuelta.bases_nuevas = plan.bases_nuevas.clone();
+    vuelta.destino_raiz_nuevo = plan.destino_raiz_nuevo;
+    vuelta.total_files = entradas.len() as u64;
+    vuelta.total_bytes = entradas.iter().map(|e| e.size).sum();
+    vuelta.dirs = plan::carpetas_del_destino(&entradas, &plan);
+    vuelta.entries = entradas;
+
+    let shared_vuelta = Shared::new();
+    ejecutar(vuelta, s.clone(), shared_vuelta.clone());
+
+    let sv = shared_vuelta.snapshot();
+    fallos += comprobar(sv.failed == 0, "la vuelta atras salio bien");
+    fallos += comprobar(origen.join("uno.txt").exists(), "uno.txt volvio al origen");
+    fallos += comprobar(
+        origen.join("sub").join("dos.bin").exists(),
+        "sub\\dos.bin volvio al origen",
+    );
+    fallos += comprobar(
+        !destino.join("uno.txt").exists() && !destino.join("sub").exists(),
+        "el destino se quedo limpio (sin los archivos ni las subcarpetas)",
+    );
+    fallos += comprobar(!destino.exists(), "y la carpeta que creamos en el destino se quito");
+
+    imprimir(fallos);
+    fallos
+}
 // ---------------------------------------------------------------------------
 // Utilidades
 // ---------------------------------------------------------------------------

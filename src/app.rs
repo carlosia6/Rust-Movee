@@ -22,6 +22,34 @@ fn fecha(t: Option<std::time::SystemTime>) -> String {
     }
 }
 
+/// Que esta haciendo ahora mismo el hilo de trabajo.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trabajo {
+    Ninguno,
+    Mover,
+    Deshacer,
+}
+
+/// Lo necesario para poder volver atras despues de un movimiento.
+struct UltimaOperacion {
+    /// El plan que se ejecuto.
+    plan: Plan,
+    /// Como acabo cada archivo.
+    statuses: Vec<EntryStatus>,
+    /// Carpetas de origen que se quitaron de la lista (para devolverlas si se vuelve atras).
+    quitadas: Vec<PathBuf>,
+    /// Carpetas del destino que se crearon en esta operacion.
+    carpetas_nuevas: Vec<PathBuf>,
+    /// Avisos y errores de la operacion, para ensenarlos antes de volver atras.
+    avisos: Vec<String>,
+}
+
+/// Datos de la vuelta atras que esta en marcha.
+struct VueltaInfo {
+    quitadas: Vec<PathBuf>,
+    carpetas_nuevas: Vec<PathBuf>,
+}
+
 pub struct App {
     settings: Settings,
     sources: Vec<PathBuf>,
@@ -52,6 +80,14 @@ pub struct App {
     es_admin: bool,
     /// Hay que preguntar por los permisos al arrancar.
     pedir_admin: bool,
+    /// Ultimo movimiento, para poder deshacerlo.
+    ultima: Option<UltimaOperacion>,
+    /// Que esta haciendo el hilo de trabajo.
+    trabajo: Trabajo,
+    /// Se esta preguntando si volver atras.
+    confirmar_deshacer: bool,
+    /// Datos de la vuelta atras en marcha.
+    vuelta: Option<VueltaInfo>,
 }
 
 impl App {
@@ -100,6 +136,10 @@ impl App {
             last_save: Instant::now(),
             es_admin,
             pedir_admin,
+            ultima: None,
+            trabajo: Trabajo::Ninguno,
+            confirmar_deshacer: false,
+            vuelta: None,
         };
         // Si origen y destino estan en discos distintos, avisamos desde el principio.
         app.auto_analyze_if_due(true);
@@ -240,6 +280,10 @@ impl App {
                     .unwrap_or_default()
             );
         }
+        self.trabajo = Trabajo::Mover;
+        // Un movimiento nuevo invalida la vuelta atras del anterior.
+        self.ultima = None;
+        self.vuelta = None;
         let statuses: Vec<EntryStatus> = plan.entries.iter().map(|e| e.status.clone()).collect();
         self.shared.reset(plan.files_to_do(), plan.bytes_to_do(), statuses);
         self.shared.set_phase(Phase::Ejecutando);
@@ -285,16 +329,7 @@ impl App {
             if let Some(h) = self.worker.take() {
                 let _ = h.join();
             }
-            let st = self.shared.snapshot();
-            self.status = st.message.clone();
-            // El plan ya se ejecuto: sus estados ya no valen.
-            if let Some(p) = self.plan.as_mut() {
-                for (i, e) in p.entries.iter_mut().enumerate() {
-                    if let Some(s) = self.shared.status.read().unwrap().get(i) {
-                        e.status = s.clone();
-                    }
-                }
-            }
+            self.tras_terminar();
         }
     }
 
@@ -407,18 +442,29 @@ impl App {
             .default_size(430.0)
             .min_size(340.0)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    self.seccion_origen(ui);
-                    ui.add_space(6.0);
-                    self.seccion_destino(ui);
-                    ui.add_space(6.0);
-                    self.seccion_modo(ui);
-                    ui.add_space(6.0);
-                    self.seccion_avanzado(ui);
-                    ui.add_space(12.0);
-                    self.botones(ui);
-                    ui.add_space(10.0);
-                });
+                // La botonera queda SIEMPRE visible en la parte de abajo: solo se
+                // desplazan los ajustes de arriba.
+                egui::Panel::bottom("panel_acciones")
+                    .resizable(false)
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        self.botones(ui);
+                        ui.add_space(8.0);
+                    });
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.seccion_origen(ui);
+                        ui.add_space(6.0);
+                        self.seccion_destino(ui);
+                        ui.add_space(6.0);
+                        self.seccion_modo(ui);
+                        ui.add_space(6.0);
+                        self.seccion_avanzado(ui);
+                        ui.add_space(10.0);
+                    });
             });
     }
 
@@ -1005,7 +1051,9 @@ impl App {
         let st = self.shared.snapshot();
         let en_pausa = self.shared.pause.load(std::sync::atomic::Ordering::SeqCst);
 
-        ui.horizontal(|ui| {
+        // horizontal_wrapped: si la ventana es estrecha, la botonera baja de linea en
+        // vez de salirse del panel (ahora esta fija abajo y no hay scroll).
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!ocupado, egui::Button::new("Analizar"))
                 .on_hover_text("Mira que se va a hacer antes de tocar nada. No modifica archivos.")
@@ -1035,6 +1083,20 @@ impl App {
                     self.status = "Cancelando...".to_string();
                 }
             }
+            if self.ultima.is_some() && !ocupado {
+                if ui
+                    .button(
+                        egui::RichText::new("Volver atras")
+                            .color(egui::Color32::from_rgb(255, 200, 140)),
+                    )
+                    .on_hover_text(
+                        "Deshace el ultimo movimiento: devuelve al origen lo que si se movio y quita del destino la carpeta que se creo.",
+                    )
+                    .clicked()
+                {
+                    self.confirmar_deshacer = true;
+                }
+            }
         });
 
         if st.phase == Phase::Terminado || st.phase == Phase::Cancelado {
@@ -1062,7 +1124,16 @@ impl App {
                 return;
             }
             match self.plan.clone() {
-                None => self.pantalla_inicio(ui),
+                None => {
+                    self.pantalla_inicio(ui);
+                    // Si ya se movio algo, la lista puede quedar vacia: el registro sigue
+                    // siendo lo mas util que ensenar.
+                    if !st.log.is_empty() {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        self.panel_registro(ui);
+                    }
+                }
                 Some(p) => self.panel_plan(ui, &p),
             }
         });
@@ -1465,6 +1536,305 @@ impl App {
 }
 
 impl App {
+    /// Que hacer cuando el hilo de trabajo termina.
+    fn tras_terminar(&mut self) {
+        let st = self.shared.snapshot();
+        let statuses = self.shared.status.read().unwrap().clone();
+
+        // Pasar los estados al plan, para que la tabla los muestre.
+        if let Some(p) = self.plan.as_mut() {
+            for (i, e) in p.entries.iter_mut().enumerate() {
+                if let Some(s) = statuses.get(i) {
+                    e.status = s.clone();
+                }
+            }
+        }
+
+        match self.trabajo {
+            Trabajo::Mover => self.terminar_movimiento(&st, statuses),
+            Trabajo::Deshacer => self.terminar_vuelta(&st),
+            Trabajo::Ninguno => self.status = st.message.clone(),
+        }
+        self.trabajo = Trabajo::Ninguno;
+    }
+
+    /// Un movimiento termino. Si salio todo bien, la carpeta movida se quita de la
+    /// lista (como si se pulsara su x). Si hubo cualquier error o aviso se queda, y
+    /// ademas se ofrece volver atras.
+    fn terminar_movimiento(&mut self, st: &crate::engine::RunState, statuses: Vec<EntryStatus>) {
+        let Some(plan) = self.plan.clone() else {
+            self.status = st.message.clone();
+            return;
+        };
+
+        let completas = plan::fuentes_completadas(&plan, &statuses);
+        let enlaces_ok = !self.settings.link_back
+            || (st.enlaces_fallidos == 0 && st.enlaces_creados >= st.enlaces_previstos);
+        let limpio = st.phase == Phase::Terminado
+            && st.failed == 0
+            && st.skipped == 0
+            && st.avisos == 0
+            && !self.settings.dry_run
+            && enlaces_ok;
+
+        // Carpetas del destino que ha creado esta operacion.
+        let mut carpetas_nuevas = Vec::new();
+        for (i, (_, base)) in plan.bases.iter().enumerate() {
+            if plan.bases_nuevas.get(i).copied().unwrap_or(false) {
+                carpetas_nuevas.push(base.clone());
+            }
+        }
+        if plan.destino_raiz_nuevo {
+            carpetas_nuevas.push(plan.dest_root.clone());
+        }
+
+        let movidos = statuses.iter().filter(|s| **s == EntryStatus::Hecho).count() as u64;
+        let mut quitadas = Vec::new();
+
+        if limpio && !completas.is_empty() {
+            // Se quitan de la lista las carpetas que se movieron enteras y bien.
+            for r in completas.iter().rev() {
+                if let Some((src, _)) = plan.bases.get(*r) {
+                    if let Some(pos) = self.sources.iter().position(|p| p == src) {
+                        self.sources.remove(pos);
+                        quitadas.push(src.clone());
+                    }
+                }
+            }
+            self.plan = None;
+            self.status = if quitadas.is_empty() {
+                "Terminado: todo correcto.".to_string()
+            } else {
+                format!(
+                    "Terminado y quitado de la lista: {}",
+                    quitadas
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+        } else if limpio {
+            self.status = "Terminado: todo correcto.".to_string();
+        } else {
+            self.status = format!(
+                "{} La carpeta se queda en la lista por si quieres reintentar, y puedes volver atras.",
+                st.message
+            );
+        }
+
+        if self.settings.mode == Mode::Mover && movidos > 0 {
+            let avisos: Vec<String> = st
+                .log
+                .iter()
+                .filter(|l| l.level != crate::engine::Level::Info)
+                .map(|l| format!("[{}] {}", l.t, l.msg))
+                .collect();
+            self.ultima = Some(UltimaOperacion {
+                plan,
+                statuses,
+                quitadas,
+                carpetas_nuevas,
+                avisos,
+            });
+        } else {
+            self.ultima = None;
+        }
+    }
+
+    /// La vuelta atras termino: se quitan del destino las carpetas vacias que se
+    /// crearon y se devuelven a la lista los origenes que se habian quitado.
+    fn terminar_vuelta(&mut self, st: &crate::engine::RunState) {
+        let Some(info) = self.vuelta.take() else {
+            self.status = st.message.clone();
+            return;
+        };
+
+        let mut quitadas = Vec::new();
+        for c in &info.carpetas_nuevas {
+            if std::fs::remove_dir(c).is_ok() {
+                quitadas.push(c.display().to_string());
+            }
+        }
+
+        let mut vueltos = 0;
+        for s in &info.quitadas {
+            if s.exists() && !self.sources.iter().any(|p| p == s) {
+                self.sources.push(s.clone());
+                vueltos += 1;
+            }
+        }
+
+        self.plan = None;
+        self.status = if st.failed > 0 {
+            format!(
+                "Vuelta atras terminada con {} error(es). {}",
+                st.failed, st.message
+            )
+        } else {
+            let mut m = format!(
+                "Deshecho: {} archivo(s) devueltos a su sitio original.",
+                crate::format::num(st.ok)
+            );
+            if !quitadas.is_empty() {
+                m.push_str(&format!(" Quitadas del destino: {}.", quitadas.join(", ")));
+            }
+            if vueltos > 0 {
+                m.push_str(&format!(" {} origen(es) devueltos a la lista.", vueltos));
+            }
+            m
+        };
+    }
+
+    /// Lanza la vuelta atras del ultimo movimiento.
+    fn hacer_deshacer(&mut self) {
+        let Some(u) = self.ultima.take() else { return };
+        let (entradas, avisos) = plan::plan_de_vuelta(&u.plan, &u.statuses);
+        if entradas.is_empty() {
+            self.status = if avisos.is_empty() {
+                "No hay nada que devolver.".to_string()
+            } else {
+                format!("No se puede volver atras: {}", avisos.join(" | "))
+            };
+            self.ultima = Some(u);
+            return;
+        }
+
+        let bytes: u64 = entradas.iter().map(|e| e.size).sum();
+        let mut p = Plan::default();
+        p.dest_root = u.plan.dest_root.clone();
+        p.sources = u.plan.sources.clone();
+        p.bases = u.plan.bases.clone();
+        p.bases_nuevas = u.plan.bases_nuevas.clone();
+        p.destino_raiz_nuevo = u.plan.destino_raiz_nuevo;
+        p.total_files = entradas.len() as u64;
+        p.total_bytes = bytes;
+        p.dirs = plan::carpetas_del_destino(&entradas, &u.plan);
+        p.entries = entradas;
+
+        let mut s = self.settings.clone();
+        s.mode = Mode::Mover;
+        s.link_back = false;
+        s.delete_empty_dirs = true;
+        s.dry_run = false;
+        s.use_recycle_bin = false;
+        s.force_copy = false;
+
+        let statuses = vec![EntryStatus::Pendiente; p.entries.len()];
+        self.shared.reset(p.total_files, p.total_bytes, statuses);
+        self.shared.set_phase(Phase::Ejecutando);
+        self.shared.log(
+            crate::engine::Level::Info,
+            format!(
+                "=== VOLVER ATRAS | {} archivos | {} | devolviendo al origen ===",
+                crate::format::num(p.total_files),
+                crate::format::bytes(bytes)
+            ),
+        );
+        for a in &avisos {
+            self.shared.log(crate::engine::Level::Aviso, a.clone());
+        }
+
+        self.vuelta = Some(VueltaInfo {
+            quitadas: u.quitadas,
+            carpetas_nuevas: u.carpetas_nuevas,
+        });
+        self.trabajo = Trabajo::Deshacer;
+        self.worker = Some(engine::spawn(p, s, Arc::clone(&self.shared)));
+        self.status = "Devolviendo los archivos a su sitio original...".to_string();
+    }
+
+    /// Ventana para confirmar que se quiere volver atras.
+    fn ui_deshacer(&mut self, ui: &mut egui::Ui) {
+        if !self.confirmar_deshacer {
+            return;
+        }
+        let Some(u) = &self.ultima else {
+            self.confirmar_deshacer = false;
+            return;
+        };
+        let total = u.statuses.iter().filter(|s| **s == EntryStatus::Hecho).count();
+        let bytes: u64 = u
+            .plan
+            .entries
+            .iter()
+            .zip(u.statuses.iter())
+            .filter(|(_, s)| **s == EntryStatus::Hecho)
+            .map(|(e, _)| e.size)
+            .sum();
+        let carpetas = u.carpetas_nuevas.clone();
+        let avisos = u.avisos.clone();
+
+        let ctx = ui.ctx().clone();
+        let mut hacer = false;
+        let mut cancelar = false;
+        egui::Window::new("Volver atras")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(&ctx, |ui| {
+                ui.set_max_width(640.0);
+                ui.label(egui::RichText::new("Se va a deshacer el ultimo movimiento.").strong());
+                ui.add_space(6.0);
+                ui.label(format!(
+                    "Se devolveran {} archivo(s) ({}) a su sitio original, comprobando otra vez que llegan bien.",
+                    crate::format::num(total as u64),
+                    crate::format::bytes(bytes)
+                ));
+                ui.add_space(4.0);
+                if carpetas.is_empty() {
+                    ui.label("El destino no pierde ninguna carpeta: no se creo ninguna nueva.");
+                } else {
+                    ui.label("Y despues se quitara del destino la carpeta que se creo en esta operacion:");
+                    for c in &carpetas {
+                        ui.label(
+                            egui::RichText::new(c.to_string_lossy().to_string())
+                                .monospace()
+                                .small(),
+                        );
+                    }
+                }
+                if !avisos.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Avisos que hubo durante el movimiento ({}):",
+                            avisos.len()
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            for a in avisos.iter().take(40) {
+                                ui.label(egui::RichText::new(a).small().weak());
+                            }
+                        });
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(egui::RichText::new("Si, volver atras").strong())
+                        .clicked()
+                    {
+                        hacer = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        cancelar = true;
+                    }
+                });
+            });
+
+        if cancelar {
+            self.confirmar_deshacer = false;
+        }
+        if hacer {
+            self.confirmar_deshacer = false;
+            self.hacer_deshacer();
+        }
+    }
+
     /// Pide a Windows que reabra la aplicacion con permisos de administrador.
     fn pedir_permisos(&mut self) {
         match crate::elevate::reiniciar_como_administrador() {
@@ -1592,6 +1962,7 @@ impl eframe::App for App {
         self.ui_center(ui);
         self.ui_help(ui);
         self.ui_admin(ui);
+        self.ui_deshacer(ui);
 
         if self.shared.snapshot().phase.running() || self.scanning {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -1717,7 +2088,20 @@ const AYUDA: &[(&str, &str)] = &[
          aplicacion no tenga los permisos).",
     ),
     (
-        "13. Donde se guardan tus ajustes",
+        "13. Al terminar: la lista y volver atras",
+        "Cuando un movimiento termina BIEN (sin errores ni avisos), la carpeta que acabas de mover se \
+         quita sola de la lista de origen, como si pulsaras su x: ya no hace falta tenerla ahi.\n\n\
+         Si hubo cualquier error o aviso, la carpeta se queda en la lista por si quieres reintentar, y \
+         aparece el boton Volver atras.\n\n\
+         Volver atras deshace el ultimo movimiento: devuelve al origen todos los archivos que si se \
+         movieron (comprobando otra vez que llegan bien) y despues quita del destino las carpetas que \
+         se crearon en esa operacion, para que el destino quede como estaba. Lo que no se pudo mover \
+         no se toca.\n\n\
+         Antes de hacerlo se abre una ventana que dice cuantos archivos va a devolver y que carpetas \
+         va a quitar del destino, para que no haya sorpresas.",
+    ),
+    (
+        "14. Donde se guardan tus ajustes",
         "En %APPDATA%\\RustMovee\\config.json. La aplicacion recuerda asi todas tus preferencias entre \
          sesiones. Puedes borrar ese archivo si quieres volver a los valores de fabrica.",
     ),

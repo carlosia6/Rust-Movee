@@ -17,7 +17,7 @@
 
 Un solo `.exe`. Nada que instalar: ni .NET, ni WebView, ni Java.
 
-![versión](https://img.shields.io/badge/versi%C3%B3n-1.0.0-3b82f6)
+![versión](https://img.shields.io/badge/versi%C3%B3n-1.1.0-3b82f6)
 ![plataforma](https://img.shields.io/badge/Windows-10%20%7C%2011%20(x64)-2f74c0)
 ![licencia](https://img.shields.io/badge/licencia-MIT-22c55e)
 ![rust](https://img.shields.io/badge/Rust-1.99-dea584)
@@ -49,6 +49,8 @@ Un solo `.exe`. Nada que instalar: ni .NET, ni WebView, ni Java.
   reubicándolos al disco nuevo.
 - **Progreso en vivo**: barra, archivos hechos, velocidad, tiempo restante y registro de todo.
 - **Pausar / Reanudar / Cancelar** en cualquier momento, sin dejar archivos a medias.
+- **Se limpia sola**: al terminar bien, la carpeta movida desaparece de la lista de origen, y hay un
+  botón para **volver atrás** si algo no salió como esperabas.
 - **Simulación**: ver exactamente qué haría, sin modificar ni un byte.
 - **Más de 30 ajustes**: filtros, conflictos, papelera, límite de velocidad, reintentos, registro...
 
@@ -67,8 +69,27 @@ copia, se verifica y después se borra el original).
 **3. Revisar y lanzar** — pulsa `Analizar`: aparece la tabla de archivos con su tamaño, su decisión y
 su estado, los choques de nombres y los avisos. Cuando todo te cuadre, pulsa **INICIAR**.
 
+> **La botonera queda fija abajo.** `Analizar`, `INICIAR`, `Volver atrás` y `Abrir la carpeta de
+> destino` están siempre a la vista en la parte inferior del panel; el desplazamiento solo mueve los
+> ajustes de arriba (hasta *Ajustes avanzados*).
+
 > ¿Primera vez? Activa **SIMULACIÓN** en *Ajustes avanzados* y pulsa Analizar: te dirá exactamente
 > qué haría, sin tocar nada.
+
+### Al terminar: la lista y «Volver atrás»
+
+- Si el movimiento termina **bien** (sin errores ni avisos), la carpeta que acabas de mover se
+  **quita sola de la lista**, como si pulsaras su `x`.
+- Si hubo **cualquier error o aviso**, la carpeta **se queda** en la lista por si quieres
+  reintentar, y aparece el botón **Volver atrás**.
+- **Volver atrás** deshace el último movimiento: devuelve al origen los archivos que sí se movieron
+  (comprobándolos otra vez) y después quita del destino las carpetas que se crearon, dejando el
+  destino como estaba. Antes de hacerlo te dice cuántos archivos va a devolver y qué carpetas va a
+  quitar.
+
+> Ejemplo: movías `C:\xampp\htdocs\proyecto` a `D:\proyectos` y a mitad falló un archivo por
+> permisos. La carpeta sigue en la lista, y con **Volver atrás** los archivos que ya estaban en D:
+> vuelven a `C:\xampp\htdocs\proyecto` y la carpeta nueva de `D:\proyectos` desaparece.
 
 > **Permisos de administrador.** Al abrirla, si no tienes permisos la app te lo pregunta con una
 > ventana y un botón (**Reiniciar como administrador**): Windows muestra su aviso de siempre y la
@@ -248,14 +269,15 @@ copy .cargo-target\release\RustMovee.exe dist\RustMovee.exe
 ### Pruebas automáticas
 
 ```powershell
-cargo test                          # 19 pruebas unitarias (formato, rutas, filtros, enlaces, textos)
-.\dist\RustMovee.exe --self-test    # 7 casos de extremo a extremo sobre archivos de verdad
+cargo test                          # 20 pruebas unitarias (formato, rutas, filtros, enlaces, textos)
+.\dist\RustMovee.exe --self-test    # 8 casos de extremo a extremo sobre archivos de verdad
 ```
 
 `--self-test` crea archivos temporales, los mueve de verdad y comprueba: mover entre discos con
 SHA-256, copiar con choque de nombres, simulación, cancelación a mitad (sin restos ni pérdida del
 original), la protección contra destino dentro del origen, el **enlace de la ruta original** (se lee y
-se escribe a través de él) y los **enlaces que había dentro** de una carpeta tipo Laravel.
+se escribe a través de él), los **enlaces que había dentro** de una carpeta tipo Laravel y la
+**vuelta atrás** (devuelve los archivos al origen y borra la carpeta creada en el destino).
 
 Las pruebas de enlaces comparan además el bloque que escribe la app con el que escribe el propio
 Windows (`mklink /J`), byte a byte.

@@ -92,6 +92,14 @@ pub struct RunState {
     pub ok: u64,
     pub skipped: u64,
     pub failed: u64,
+    /// Avisos emitidos durante la ejecucion (si hay alguno, algo no salio perfecto).
+    pub avisos: u64,
+    /// Enlaces creados en la ruta original.
+    pub enlaces_creados: u64,
+    /// Enlaces en la ruta original que el analisis daba por posibles.
+    pub enlaces_previstos: u64,
+    /// Enlaces que no se pudieron crear o recrear.
+    pub enlaces_fallidos: u64,
     pub message: String,
     pub log: Vec<LogLine>,
 }
@@ -111,6 +119,10 @@ impl Default for RunState {
             ok: 0,
             skipped: 0,
             failed: 0,
+            avisos: 0,
+            enlaces_creados: 0,
+            enlaces_previstos: 0,
+            enlaces_fallidos: 0,
             message: String::new(),
             log: Vec::new(),
         }
@@ -181,6 +193,9 @@ impl Shared {
         };
         {
             let mut st = self.st.lock().unwrap();
+            if level == Level::Aviso {
+                st.avisos += 1;
+            }
             st.log.push(line.clone());
             if st.log.len() > MAX_LOG {
                 let extra = st.log.len() - MAX_LOG;
@@ -832,6 +847,9 @@ impl<'a> Runner<'a> {
             st.elapsed = elapsed;
             st.speed = speed;
             st.eta = Some(0.0);
+            st.enlaces_creados = self.enlaces_original + self.enlaces_internos;
+            st.enlaces_previstos = self.enlaces_previstos;
+            st.enlaces_fallidos = self.enlaces_fallidos;
             st.phase = if cancelled { Phase::Cancelado } else { Phase::Terminado };
             let mut extra = String::new();
             let total_enlaces = self.enlaces_original + self.enlaces_internos;

@@ -72,7 +72,8 @@ pub struct Entry {
     pub status: EntryStatus,
     /// Ruta relativa, solo para mostrar en la tabla.
     pub rel: String,
-
+    /// Indice de la carpeta de origen de la que salio, dentro de `Plan::bases`.
+    pub raiz: usize,
 }
 
 impl Entry {
@@ -123,6 +124,10 @@ pub struct Plan {
     pub enlaces_internos: Vec<LinkItem>,
     /// Pares (carpeta de origen -> carpeta en el destino), para reubicar enlaces.
     pub bases: Vec<(PathBuf, PathBuf)>,
+    /// Para cada base, true si NO existia antes de empezar (la creamos nosotros).
+    pub bases_nuevas: Vec<bool>,
+    /// true si la carpeta de destino elegida tampoco existia.
+    pub destino_raiz_nuevo: bool,
     /// Subcarpetas encontradas en el origen (de mas profunda a menos), para limpiar vacias.
     pub dirs: Vec<PathBuf>,
     pub total_bytes: u64,
@@ -227,6 +232,7 @@ pub fn build(sources: &[PathBuf], dest_root: &Path, s: &Settings, fingerprint: S
     let enlazar = s.link_back && s.mode == Mode::Mover;
     let mut taken: HashSet<String> = HashSet::new();
     let mut bases: Vec<(PathBuf, PathBuf)> = Vec::new(); // (origen, base en destino)
+    let mut bases_nuevas: Vec<bool> = Vec::new();
 
     for src in sources {
         if !src.exists() {
@@ -255,7 +261,9 @@ pub fn build(sources: &[PathBuf], dest_root: &Path, s: &Settings, fingerprint: S
                 ));
             }
         }
+        let idx_raiz = bases.len();
         bases.push((src.clone(), base.clone()));
+        bases_nuevas.push(std::fs::symlink_metadata(&base).is_err());
 
         if !src_is_dir {
             // Archivo suelto.
@@ -265,7 +273,7 @@ pub fn build(sources: &[PathBuf], dest_root: &Path, s: &Settings, fingerprint: S
                     continue;
                 }
                 let target = base.join(src.file_name().unwrap_or_default());
-                add_entry(&mut plan, src, target, &md, s, &mut taken, String::new());
+                add_entry(&mut plan, src, target, &md, s, &mut taken, String::new(), idx_raiz);
             }
             continue;
         }
@@ -354,11 +362,13 @@ pub fn build(sources: &[PathBuf], dest_root: &Path, s: &Settings, fingerprint: S
                 base.join(&rel)
             };
             let rel_show = rel.to_string_lossy().to_string();
-            add_entry(&mut plan, path, target, &md, s, &mut taken, rel_show);
+            add_entry(&mut plan, path, target, &md, s, &mut taken, rel_show, idx_raiz);
         }
     }
 
     plan.bases = bases;
+    plan.bases_nuevas = bases_nuevas;
+    plan.destino_raiz_nuevo = std::fs::symlink_metadata(dest_root).is_err();
 
     if plan.entries.is_empty() && plan.errors.is_empty() {
         plan.warnings
@@ -449,6 +459,7 @@ fn add_entry(
     s: &Settings,
     taken: &mut HashSet<String>,
     rel: String,
+    raiz: usize,
 ) {
     // El archivo ya esta en su sitio: no hay nada que hacer.
     if disk::normalize(source) == disk::normalize(&target) {
@@ -486,6 +497,7 @@ fn add_entry(
         pending,
         status: EntryStatus::Pendiente,
         rel,
+        raiz,
     });
 }
 
@@ -680,6 +692,93 @@ pub fn sanitize_name(name: &str) -> String {
         .to_string()
 }
 
+// ---------------------------------------------------------------------------
+// Despues de mover: que se puede quitar de la lista y como volver atras
+// ---------------------------------------------------------------------------
+
+/// Indices (en `Plan::bases`) de las carpetas de origen que se movieron ENTERAS y
+/// sin ningun problema: todos sus archivos acabaron en el destino.
+pub fn fuentes_completadas(plan: &Plan, statuses: &[EntryStatus]) -> Vec<usize> {
+    let mut completas = Vec::new();
+    for r in 0..plan.bases.len() {
+        let mut tiene_archivos = false;
+        let mut bien = true;
+        for (i, e) in plan.entries.iter().enumerate() {
+            if e.raiz != r {
+                continue;
+            }
+            tiene_archivos = true;
+            let st = statuses.get(i).cloned().unwrap_or(EntryStatus::Pendiente);
+            if st != EntryStatus::Hecho {
+                bien = false;
+                break;
+            }
+        }
+        if tiene_archivos && bien {
+            completas.push(r);
+        }
+    }
+    completas
+}
+
+/// Prepara la vuelta atras: entradas para devolver al origen lo que ya se movio, y
+/// una lista de cosas que no se pueden deshacer (para poder explicarlo).
+pub fn plan_de_vuelta(plan: &Plan, statuses: &[EntryStatus]) -> (Vec<Entry>, Vec<String>) {
+    let mut entradas = Vec::new();
+    let mut avisos = Vec::new();
+    for (i, e) in plan.entries.iter().enumerate() {
+        let st = statuses.get(i).cloned().unwrap_or(EntryStatus::Pendiente);
+        if st != EntryStatus::Hecho {
+            continue;
+        }
+        if std::fs::symlink_metadata(&e.target).is_err() {
+            avisos.push(format!("Ya no esta en el destino: {}", e.target.display()));
+            continue;
+        }
+        if std::fs::symlink_metadata(&e.source).is_ok() {
+            avisos.push(format!(
+                "No se toca: en el origen ya hay algo llamado {}",
+                e.source.display()
+            ));
+            continue;
+        }
+        entradas.push(Entry {
+            source: e.target.clone(),
+            target: e.source.clone(),
+            size: e.size,
+            modified: e.modified,
+            decision: Decision::Copiar,
+            conflict: false,
+            pending: false,
+            status: EntryStatus::Pendiente,
+            rel: e.rel.clone(),
+            raiz: e.raiz,
+        });
+    }
+    (entradas, avisos)
+}
+
+/// Carpetas del destino que pueden quedar vacias al devolver los archivos (de la mas
+/// profunda a la menos, para poder quitarlas en orden).
+pub fn carpetas_del_destino(entradas: &[Entry], plan: &Plan) -> Vec<PathBuf> {
+    let mut conjunto: HashSet<PathBuf> = HashSet::new();
+    for e in entradas {
+        let mut actual = e.source.parent().map(|p| p.to_path_buf());
+        while let Some(d) = actual {
+            let es_base = plan.bases.iter().any(|(_, base)| base == &d);
+            conjunto.insert(d.clone());
+            if es_base {
+                break;
+            }
+            actual = d.parent().map(|p| p.to_path_buf());
+        }
+    }
+    let mut v: Vec<PathBuf> = conjunto.into_iter().collect();
+    v.sort();
+    v.reverse();
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,5 +809,51 @@ mod tests {
     #[test]
     fn saneado() {
         assert_eq!(sanitize_name("mi:carpeta*?"), "micarpeta");
+    }
+    fn entrada(src: &str, dst: &str, raiz: usize) -> Entry {
+        Entry {
+            source: PathBuf::from(src),
+            target: PathBuf::from(dst),
+            size: 1,
+            modified: None,
+            decision: Decision::Copiar,
+            conflict: false,
+            pending: false,
+            status: EntryStatus::Pendiente,
+            rel: String::new(),
+            raiz,
+        }
+    }
+
+    #[test]
+    fn sabe_que_fuentes_se_completaron() {
+        let plan = Plan {
+            bases: vec![
+                (PathBuf::from("C:\\a"), PathBuf::from("D:\\a")),
+                (PathBuf::from("C:\\b"), PathBuf::from("D:\\b")),
+            ],
+            entries: vec![
+                entrada("C:\\a\\1", "D:\\a\\1", 0),
+                entrada("C:\\a\\2", "D:\\a\\2", 0),
+                entrada("C:\\b\\1", "D:\\b\\1", 1),
+            ],
+            ..Default::default()
+        };
+
+        // La segunda carpeta fallo: solo la primera se da por completada.
+        let mut statuses = vec![
+            EntryStatus::Hecho,
+            EntryStatus::Hecho,
+            EntryStatus::Error("fallo".to_string()),
+        ];
+        assert_eq!(fuentes_completadas(&plan, &statuses), vec![0]);
+
+        // Si todo va bien, las dos.
+        statuses[2] = EntryStatus::Hecho;
+        assert_eq!(fuentes_completadas(&plan, &statuses), vec![0, 1]);
+
+        // Un aviso/omision no cuenta como completada.
+        statuses[1] = EntryStatus::Omitido;
+        assert_eq!(fuentes_completadas(&plan, &statuses), vec![1]);
     }
 }
