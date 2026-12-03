@@ -135,6 +135,8 @@ pub struct Shared {
     pub status: RwLock<Vec<EntryStatus>>,
     pub cancel: AtomicBool,
     pub pause: AtomicBool,
+    /// Pregunta pendiente (archivo abierto en otro programa) y su respuesta.
+    pub pregunta: Mutex<Option<Pregunta>>,
     ctx: Mutex<Option<egui::Context>>,
     last_repaint: Mutex<Instant>,
 }
@@ -146,6 +148,7 @@ impl Shared {
             status: RwLock::new(Vec::new()),
             cancel: AtomicBool::new(false),
             pause: AtomicBool::new(false),
+            pregunta: Mutex::new(None),
             ctx: Mutex::new(None),
             last_repaint: Mutex::new(Instant::now() - Duration::from_secs(1)),
         })
@@ -217,6 +220,7 @@ impl Shared {
         };
         drop(st);
         *self.status.write().unwrap() = status;
+        *self.pregunta.lock().unwrap() = None;
         self.cancel.store(false, Ordering::SeqCst);
         self.pause.store(false, Ordering::SeqCst);
         self.touch_now();
@@ -353,6 +357,25 @@ fn run(plan: Plan, s: Settings, shared: Arc<Shared>) {
     runner.finish(cancelled);
 }
 
+/// Que hacer cuando un archivo esta abierto en otro programa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Respuesta {
+    /// Cerrar el programa y volver a intentarlo.
+    CerrarYReintentar,
+    /// Dejar ese archivo sin mover y seguir con los demas.
+    Omitir,
+    /// Parar la operacion.
+    Cancelar,
+}
+
+/// Pregunta pendiente de responder desde la interfaz.
+#[derive(Clone, Debug)]
+pub struct Pregunta {
+    pub archivo: PathBuf,
+    pub procesos: Vec<crate::procesos::Proceso>,
+    pub respuesta: Option<Respuesta>,
+}
+
 enum Outcome {
     Done,
     Skipped,
@@ -464,6 +487,81 @@ impl<'a> Runner<'a> {
     }
 
 
+    /// Si otro programa tiene abierto el archivo, se lo preguntamos al usuario.
+    /// Devuelve None cuando nadie lo tiene abierto (seguimos con los reintentos).
+    fn preguntar(&mut self, entry: &crate::plan::Entry) -> Option<Respuesta> {
+        let procesos = crate::procesos::quien_lo_tiene_abierto(&entry.source);
+        if procesos.is_empty() {
+            return None;
+        }
+        let nombres: Vec<String> = procesos.iter().map(|p| p.descripcion()).collect();
+        self.log(
+            Level::Aviso,
+            format!(
+                "Windows no deja tocar {} porque lo tiene abierto: {}",
+                entry.source.display(),
+                nombres.join(", ")
+            ),
+        );
+        {
+            let mut p = self.shared.pregunta.lock().unwrap();
+            *p = Some(Pregunta {
+                archivo: entry.source.clone(),
+                procesos,
+                respuesta: None,
+            });
+        }
+        self.shared.touch_now();
+
+        let respuesta = loop {
+            if self.shared.is_cancelled() {
+                break Some(Respuesta::Cancelar);
+            }
+            let r = {
+                let mut p = self.shared.pregunta.lock().unwrap();
+                match p.as_mut() {
+                    Some(q) => q.respuesta,
+                    None => None,
+                }
+            };
+            if let Some(r) = r {
+                break Some(r);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        *self.shared.pregunta.lock().unwrap() = None;
+        self.shared.touch_now();
+        respuesta
+    }
+
+    /// Cierra los programas que tienen el archivo abierto y espera un momento.
+    fn cerrar_los_que_lo_tienen(&mut self, entry: &crate::plan::Entry) {
+        let procesos = crate::procesos::quien_lo_tiene_abierto(&entry.source);
+        if procesos.is_empty() {
+            return;
+        }
+        for p in procesos {
+            if crate::procesos::ya_no_existe(p.pid) {
+                continue;
+            }
+            self.log(
+                Level::Info,
+                format!("Cerrando {} para poder mover el archivo...", p.descripcion()),
+            );
+            match crate::procesos::cerrar_proceso(p.pid) {
+                Ok(()) => self.log(
+                    Level::Ok,
+                    format!("{} se cerro. Se vuelve a intentar.", p.nombre),
+                ),
+                Err(e) => self.log(
+                    Level::Aviso,
+                    format!("No se pudo cerrar {}: {}", p.descripcion(), e),
+                ),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
     /// Procesa un archivo del plan.
     fn process(&mut self, plan: &Plan, i: usize, s: &Settings) -> Outcome {
         let entry = &plan.entries[i];
@@ -497,6 +595,7 @@ impl<'a> Runner<'a> {
         self.publish(&entry.name(), false);
 
         let mut attempt = 0u32;
+        let mut preguntado = false;
         loop {
             match self.intentar(entry, s, i) {
                 Ok(()) => {
@@ -518,6 +617,44 @@ impl<'a> Runner<'a> {
                     return Outcome::Cancelled;
                 }
                 Err(CopyError::Fallo(m)) => {
+                    // Si otro programa lo tiene abierto, se pregunta al usuario una vez.
+                    if !preguntado {
+                        preguntado = true;
+                        match self.preguntar(entry) {
+                            Some(Respuesta::CerrarYReintentar) => {
+                                self.cerrar_los_que_lo_tienen(entry);
+                                continue;
+                            }
+                            Some(Respuesta::Omitir) => {
+                                self.set_status(i, EntryStatus::Omitido);
+                                {
+                                    let mut st = self.shared.st.lock().unwrap();
+                                    st.skipped += 1;
+                                    st.done_files += 1;
+                                }
+                                self.log(
+                                    Level::Aviso,
+                                    format!(
+                                        "Omitido: otro programa tiene abierto {}",
+                                        entry.source.display()
+                                    ),
+                                );
+                                return Outcome::Skipped;
+                            }
+                            Some(Respuesta::Cancelar) => {
+                                self.set_status(i, EntryStatus::Pendiente);
+                                self.log(
+                                    Level::Aviso,
+                                    format!(
+                                        "Cancelado por el archivo en uso: {}",
+                                        entry.source.display()
+                                    ),
+                                );
+                                return Outcome::Cancelled;
+                            }
+                            None => {}
+                        }
+                    }
                     if attempt < s.retries {
                         attempt += 1;
                         self.log(

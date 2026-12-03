@@ -17,7 +17,7 @@
 
 Un solo `.exe`. Nada que instalar: ni .NET, ni WebView, ni Java.
 
-![versión](https://img.shields.io/badge/versi%C3%B3n-1.1.1-3b82f6)
+![versión](https://img.shields.io/badge/versi%C3%B3n-1.2.0-3b82f6)
 ![plataforma](https://img.shields.io/badge/Windows-10%20%7C%2011%20(x64)-2f74c0)
 ![licencia](https://img.shields.io/badge/licencia-MIT-22c55e)
 ![rust](https://img.shields.io/badge/Rust-1.99-dea584)
@@ -51,6 +51,8 @@ Un solo `.exe`. Nada que instalar: ni .NET, ni WebView, ni Java.
 - **Pausar / Reanudar / Cancelar** en cualquier momento, sin dejar archivos a medias.
 - **Se limpia sola**: al terminar bien, la carpeta movida desaparece de la lista de origen, y hay un
   botón para **volver atrás** si algo no salió como esperabas.
+- **Si un archivo está abierto en otro programa**, te dice **cuál** es y te ofrece cerrarlo para
+  continuar (o saltarlo, o cancelar).
 - **Simulación**: ver exactamente qué haría, sin modificar ni un byte.
 - **Más de 30 ajustes**: filtros, conflictos, papelera, límite de velocidad, reintentos, registro...
 
@@ -272,8 +274,8 @@ copy .cargo-target\release\RustMovee.exe dist\RustMovee.exe
 ### Pruebas automáticas
 
 ```powershell
-cargo test                          # 20 pruebas unitarias (formato, rutas, filtros, enlaces, textos)
-.\dist\RustMovee.exe --self-test    # 9 casos de extremo a extremo sobre archivos de verdad
+cargo test                          # 21 pruebas unitarias (formato, rutas, filtros, enlaces, textos, procesos)
+.\dist\RustMovee.exe --self-test    # 10 casos de extremo a extremo sobre archivos de verdad
 ```
 
 `--self-test` crea archivos temporales, los mueve de verdad y comprueba: mover entre discos con
@@ -296,6 +298,7 @@ Windows (`mklink /J`), byte a byte.
 | «Error: ... igvk64.dll» en el registro de Windows | Fallo conocido del controlador Vulkan de algunas gráficas Intel. La app ya usa OpenGL, así que no le afecta. |
 | Un archivo se marca con error «no se pudo borrar el original» | El archivo **ya está en el destino**; lo único que falló fue borrarlo del origen (suele ser un archivo en uso, o una carpeta protegida). Ciérralo y bórralo a mano, o usa **Reiniciar como administrador**. |
 | «Acceso denegado» al mover desde `C:\xampp`, `Program Files`, etc. | Esos sitios necesitan permisos de administrador. Pulsa **Reiniciar como administrador** en la barra superior (o «Sí» en la ventana que sale al abrir la app). |
+| Un archivo no se mueve porque **está abierto** en otro programa | La app te dice **qué programa** lo tiene abierto (el mismo aviso que usa Windows) y te ofrece **Cerrar y continuar** (le pide que se cierre y, si no responde en unos segundos, lo fuerza), **Saltar ese archivo** o **Cancelar la operación**. |
 | Rutas muy largas (más de 260 caracteres) | Limitación de Windows. Acorta los nombres de las carpetas intermedias. |
 | Un disco externo se desconecta a mitad | Sube los **reintentos** en *Ajustes avanzados*. |
 | Quiero recuperar algo que se borró | Activa **Borrar el original a la Papelera** antes de mover, o busca en la Papelera de reciclaje. |

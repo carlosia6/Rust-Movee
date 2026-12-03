@@ -36,6 +36,7 @@ pub fn run() -> i32 {
     fallos += caso_enlace_interno(&base);
     fallos += caso_volver_atras(&base);
     fallos += caso_volver_atras_con_enlace(&base);
+    fallos += caso_archivo_abierto(&base);
 
     let _ = std::fs::remove_dir_all(&base);
 
@@ -569,6 +570,111 @@ fn caso_volver_atras_con_enlace(base: &Path) -> u32 {
     );
     fallos += comprobar(!crate::link::es_enlace(&enlace), "y la ruta original ya no es un enlace");
     fallos += comprobar(!real.exists(), "la carpeta nueva del destino se quito");
+
+    imprimir(fallos);
+    fallos
+}
+fn caso_archivo_abierto(base: &Path) -> u32 {
+    println!("\n-- Caso 10: archivo abierto en otro programa (se avisa y se cierra) --");
+    let origen = base.join("c10_origen");
+    let destino = base.join("c10_destino");
+    std::fs::create_dir_all(&origen).unwrap();
+    let bloqueado = origen.join("bloqueado.txt");
+    std::fs::write(&bloqueado, b"contenido bloqueado").unwrap();
+    std::fs::write(origen.join("libre.txt"), b"sin problemas").unwrap();
+
+    // Un proceso aparte que deja el archivo abierto en exclusiva.
+    let script = base.join("c10_bloquea.ps1");
+    std::fs::write(
+        &script,
+        format!(
+            "$f = [IO.File]::Open('{}', 'Open', 'Read', 'None')\nStart-Sleep -Seconds 40\n$f.Close()\n",
+            bloqueado.display()
+        ),
+    )
+    .unwrap();
+    let mut hijo = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script.to_string_lossy(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("no se pudo lanzar el proceso que bloquea el archivo");
+    let pid = hijo.id();
+
+    let mut fallos = 0;
+
+    // 1) La aplicacion sabe QUIEN lo tiene abierto.
+    let mut detectado = false;
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if crate::procesos::quien_lo_tiene_abierto(&bloqueado)
+            .iter()
+            .any(|p| p.pid == pid)
+        {
+            detectado = true;
+            break;
+        }
+    }
+    fallos += comprobar(
+        detectado,
+        "se detecta el programa que tiene abierto el archivo (Restart Manager)",
+    );
+
+    // 2) Movimiento. Aqui hacemos de interfaz: respondemos a la pregunta.
+    let mut s = Settings::default();
+    s.mode = Mode::Mover;
+    s.verify = Verify::Tamano;
+    s.conflict = Conflict::Sobrescribir;
+    s.force_copy = true;
+    s.retries = 0;
+
+    let (plan, shared) = analizar(&origen, &destino, &s);
+    let shared2 = Arc::clone(&shared);
+    let s2 = s.clone();
+    let hilo = std::thread::spawn(move || engine::run_blocking(plan, s2, shared2));
+
+    let mut preguntas = 0;
+    let inicio = std::time::Instant::now();
+    loop {
+        let pendiente = { shared.pregunta.lock().unwrap().is_some() };
+        if pendiente {
+            preguntas += 1;
+            let mut p = shared.pregunta.lock().unwrap();
+            if let Some(q) = p.as_mut() {
+                q.respuesta = Some(crate::engine::Respuesta::CerrarYReintentar);
+            }
+            drop(p);
+        }
+        if hilo.is_finished() || inicio.elapsed().as_secs() > 40 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = hilo.join();
+    let _ = hijo.kill();
+    let _ = hijo.wait();
+
+    fallos += comprobar(
+        preguntas > 0,
+        &format!("la aplicacion pregunto que hacer ({} pregunta/s)", preguntas),
+    );
+    let st = shared.snapshot();
+    fallos += comprobar(
+        st.failed == 0,
+        &format!("el movimiento termino sin errores (failed={})", st.failed),
+    );
+    fallos += comprobar(
+        destino.join("bloqueado.txt").exists(),
+        "el archivo que estaba abierto acabo en el destino",
+    );
+    fallos += comprobar(destino.join("libre.txt").exists(), "y el otro tambien");
+    fallos += comprobar(!bloqueado.exists(), "los originales ya no estan en el origen");
 
     imprimir(fallos);
     fallos

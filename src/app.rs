@@ -1782,6 +1782,75 @@ impl App {
         self.status = "Devolviendo los archivos a su sitio original...".to_string();
     }
 
+    /// Ventana que pregunta que hacer cuando un archivo esta abierto en otro programa.
+    fn ui_pregunta(&mut self, ui: &mut egui::Ui) {
+        let datos = {
+            let p = self.shared.pregunta.lock().unwrap();
+            p.as_ref()
+                .map(|q| (q.archivo.clone(), q.procesos.clone()))
+        };
+        let Some((archivo, procesos)) = datos else {
+            return;
+        };
+
+        let ctx = ui.ctx().clone();
+        let mut respuesta: Option<crate::engine::Respuesta> = None;
+        egui::Window::new("Un archivo esta abierto en otro programa")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(&ctx, |ui| {
+                ui.set_max_width(660.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Windows no deja mover este archivo porque otro programa lo tiene abierto:",
+                    )
+                    .strong(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(crate::format::ellipsize(&archivo.to_string_lossy(), 92))
+                        .monospace()
+                        .small(),
+                );
+                ui.add_space(8.0);
+                ui.label("Lo tiene abierto:");
+                for p in &procesos {
+                    ui.label(egui::RichText::new(format!("   - {}", p.descripcion())).strong());
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Al cerrar y continuar se le pide al programa que se cierre (como pulsar su X) y, si no responde en unos segundos, se fuerza el cierre. Si tiene cambios sin guardar, se pueden perder.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(egui::RichText::new("Cerrar y continuar").strong())
+                        .clicked()
+                    {
+                        respuesta = Some(crate::engine::Respuesta::CerrarYReintentar);
+                    }
+                    if ui.button("Saltar este archivo").clicked() {
+                        respuesta = Some(crate::engine::Respuesta::Omitir);
+                    }
+                    if ui.button("Cancelar la operacion").clicked() {
+                        respuesta = Some(crate::engine::Respuesta::Cancelar);
+                    }
+                });
+            });
+
+        if let Some(r) = respuesta {
+            if let Some(q) = self.shared.pregunta.lock().unwrap().as_mut() {
+                q.respuesta = Some(r);
+            }
+            self.shared.touch_now();
+        }
+    }
+
     /// Ventana que explica por que no se pudo volver atras.
     fn ui_aviso(&mut self, ui: &mut egui::Ui) {
         let Some(texto) = self.aviso_volver.clone() else {
@@ -2032,6 +2101,7 @@ impl eframe::App for App {
         self.ui_admin(ui);
         self.ui_deshacer(ui);
         self.ui_aviso(ui);
+        self.ui_pregunta(ui);
 
         if self.shared.snapshot().phase.running() || self.scanning {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -2170,7 +2240,20 @@ const AYUDA: &[(&str, &str)] = &[
          va a quitar del destino, para que no haya sorpresas.",
     ),
     (
-        "14. Donde se guardan tus ajustes",
+        "14. Si un archivo esta abierto en otro programa",
+        "A veces Windows no deja mover un archivo porque otro programa lo tiene abierto (un navegador, \
+         un editor, un reproductor...). Ahora la aplicacion averigua QUE programa es (con la misma API \
+         que usa Windows para sus avisos de archivo en uso) y te lo dice en una ventana, en vez de \
+         dejar solo un error.\n\n\
+         Puedes elegir:\n\
+         - Cerrar y continuar: se le pide al programa que se cierre (como pulsar su X) y, si no responde \
+         en unos segundos, se fuerza el cierre. Si tiene cambios sin guardar, se pueden perder.\n\
+         - Saltar este archivo: ese archivo se queda sin mover y la operacion sigue con los demas.\n\
+         - Cancelar la operacion: se para todo.\n\n\
+         La pregunta se hace una vez por cada archivo que este abierto.",
+    ),
+    (
+        "15. Donde se guardan tus ajustes",
         "En %APPDATA%\\RustMovee\\config.json. La aplicacion recuerda asi todas tus preferencias entre \
          sesiones. Puedes borrar ese archivo si quieres volver a los valores de fabrica.",
     ),
@@ -2199,3 +2282,4 @@ mod tests {
         }
     }
 }
+

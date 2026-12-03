@@ -14,6 +14,7 @@ mod engine;
 mod format;
 mod link;
 mod plan;
+mod procesos;
 mod selftest;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
