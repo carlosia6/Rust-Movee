@@ -1,0 +1,10 @@
+/target
+/.cargo-target
+/.logs
+/smoke_test
+/.vendor
+/dist
+
+# Archivos de prueba generados por --self-test
+/.selftest
+*.log

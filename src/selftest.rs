@@ -1,0 +1,505 @@
+//! Prueba automatica de extremo a extremo del motor, sin abrir ventana.
+//!
+//! Se ejecuta con `RustMovee.exe --self-test` y devuelve 0 si todo esta bien.
+//! Comprueba de verdad: crea archivos, los mueve y los copia entre carpetas,
+//! verifica el contenido y cuenta los fallos.
+
+use crate::config::{Conflict, Mode, Settings, Verify};
+use crate::engine::{self, Shared};
+use crate::plan;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+fn main_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("rust-movee-selftest-{}", std::process::id()))
+}
+
+pub fn run() -> i32 {
+    let base = main_dir();
+    let _ = std::fs::remove_dir_all(&base);
+    if let Err(e) = std::fs::create_dir_all(&base) {
+        eprintln!("No se pudo crear la carpeta de prueba {}: {}", base.display(), e);
+        return 2;
+    }
+    println!("=== Rust-Movee: prueba automatica ===");
+    println!("Carpeta de trabajo: {}", base.display());
+
+    let mut fallos = 0;
+    fallos += caso_mover_entre_volumenes(&base);
+    fallos += caso_copiar_y_renombrar(&base);
+    fallos += caso_simulacion(&base);
+    fallos += caso_cancelar(&base);
+    fallos += caso_origen_dentro_del_destino(&base);
+    fallos += caso_enlace_original(&base);
+    fallos += caso_enlace_interno(&base);
+
+    let _ = std::fs::remove_dir_all(&base);
+
+    println!();
+    if fallos == 0 {
+        println!("RESULTADO: TODO CORRECTO (0 fallos)");
+        0
+    } else {
+        println!("RESULTADO: {} COMPROBACION(ES) FALLIDA(S)", fallos);
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+fn caso_mover_entre_volumenes(base: &Path) -> u32 {
+    println!("\n-- Caso 1: MOVER con verificacion SHA-256 (forzando copiar+borrar) --");
+    let origen = base.join("c1_origen");
+    let destino = base.join("c1_destino");
+    preparar(&origen);
+    std::fs::create_dir_all(&destino).unwrap();
+
+    let mut s = Settings::default();
+    s.mode = Mode::Mover;
+    s.verify = Verify::Sha256;
+    s.conflict = Conflict::Omitir;
+    s.force_copy = true; // simula discos distintos
+
+    let (plan, shared) = analizar(&origen, &destino, &s);
+    let antes = huellas(&origen);
+    ejecutar(plan, s.clone(), shared.clone());
+
+    let mut fallos = 0;
+    let st = shared.snapshot();
+    fallos += comprobar(st.ok >= 3, &format!("se movieron los archivos (ok={})", st.ok));
+    fallos += comprobar(st.failed == 0, &format!("sin errores (failed={})", st.failed));
+    fallos += comprobar(!origen.join("a.txt").exists(), "el original a.txt ya no esta");
+    fallos += comprobar(destino.join("a.txt").exists(), "a.txt llego al destino");
+    fallos += comprobar(
+        destino.join("sub").join("b.bin").exists(),
+        "la subcarpeta se recreo (sub/b.bin)",
+    );
+    fallos += comprobar(
+        destino.join("sub").join("deep").join("c.txt").exists(),
+        "se recreo sub/deep/c.txt",
+    );
+    let despues = huellas(&destino);
+    fallos += comprobar(
+        antes == despues,
+        "el contenido del destino es identico al del origen (SHA-256)",
+    );
+    fallos += comprobar(
+        !hay_temporales(&destino),
+        "no quedaron archivos temporales en el destino",
+    );
+    fallos += comprobar(
+        !destino.join("basura.tmp").exists() && origen.join("basura.tmp").exists(),
+        "el filtro dejo fuera basura.tmp: no viajo al destino y sigue en el origen",
+    );
+    imprimir(fallos);
+    fallos
+}
+
+fn caso_copiar_y_renombrar(base: &Path) -> u32 {
+    println!("\n-- Caso 2: COPIAR con choque de nombres y politica Renombrar --");
+    let origen = base.join("c2_origen");
+    let destino = base.join("c2_destino");
+    std::fs::create_dir_all(&origen).unwrap();
+    std::fs::create_dir_all(&destino).unwrap();
+    std::fs::write(origen.join("informe.txt"), b"version nueva").unwrap();
+    std::fs::write(destino.join("informe.txt"), b"version vieja").unwrap();
+
+    let mut s = Settings::default();
+    s.mode = Mode::Copiar;
+    s.verify = Verify::Tamano;
+    s.conflict = Conflict::Renombrar;
+
+    let (plan, shared) = analizar(&origen, &destino, &s);
+    ejecutar(plan, s.clone(), shared.clone());
+
+    let mut fallos = 0;
+    let st = shared.snapshot();
+    fallos += comprobar(st.ok == 1, &format!("se copio 1 archivo (ok={})", st.ok));
+    fallos += comprobar(origen.join("informe.txt").exists(), "el original sigue ahi (era copiar)");
+    fallos += comprobar(destino.join("informe.txt").exists(), "el archivo viejo sigue ahi");
+    fallos += comprobar(
+        destino.join("informe (1).txt").exists(),
+        "la copia se guardo como 'informe (1).txt'",
+    );
+    fallos += comprobar(
+        std::fs::read(destino.join("informe.txt")).unwrap() == b"version vieja",
+        "no se toco el archivo viejo",
+    );
+    fallos += comprobar(
+        std::fs::read(destino.join("informe (1).txt")).unwrap() == b"version nueva",
+        "la copia nueva tiene el contenido del origen",
+    );
+    imprimir(fallos);
+    fallos
+}
+
+fn caso_simulacion(base: &Path) -> u32 {
+    println!("\n-- Caso 3: SIMULACION (no debe tocar nada) --");
+    let origen = base.join("c3_origen");
+    let destino = base.join("c3_destino");
+    std::fs::create_dir_all(&origen).unwrap();
+    std::fs::create_dir_all(&destino).unwrap();
+    std::fs::write(origen.join("dato.bin"), vec![7u8; 4096]).unwrap();
+
+    let mut s = Settings::default();
+    s.mode = Mode::Mover;
+    s.verify = Verify::Sha256;
+    s.dry_run = true;
+
+    let (plan, shared) = analizar(&origen, &destino, &s);
+    ejecutar(plan, s.clone(), shared.clone());
+
+    let mut fallos = 0;
+    fallos += comprobar(origen.join("dato.bin").exists(), "el origen sigue intacto");
+    fallos += comprobar(
+        !destino.join("dato.bin").exists(),
+        "no se creo nada en el destino",
+    );
+    let st = shared.snapshot();
+    fallos += comprobar(st.failed == 0, "sin errores en la simulacion");
+    imprimir(fallos);
+    fallos
+}
+
+fn caso_cancelar(base: &Path) -> u32 {
+    println!("\n-- Caso 4: CANCELAR a mitad (no debe dejar restos ni borrar el original) --");
+    let origen = base.join("c4_origen");
+    let destino = base.join("c4_destino");
+    std::fs::create_dir_all(&origen).unwrap();
+    std::fs::create_dir_all(&destino).unwrap();
+    let grande = origen.join("grande.bin");
+    std::fs::write(&grande, vec![3u8; 24 * 1024 * 1024]).unwrap();
+
+    let mut s = Settings::default();
+    s.mode = Mode::Mover;
+    s.verify = Verify::Sha256;
+    s.force_copy = true;
+    s.speed_limit_mbps = 4.0; // 24 MB a 4 MB/s: hay tiempo de sobra para cancelar
+    s.buffer_kb = 256;
+
+    let (plan, shared) = analizar(&origen, &destino, &s);
+    let shared2 = Arc::clone(&shared);
+    let s2 = s.clone();
+    let hilo = std::thread::spawn(move || engine::run_blocking(plan, s2, shared2));
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    shared.cancel.store(true, Ordering::SeqCst);
+    let _ = hilo.join();
+
+    let mut fallos = 0;
+    let st = shared.snapshot();
+    fallos += comprobar(
+        st.phase == crate::engine::Phase::Cancelado,
+        &format!("quedo marcado como cancelado (fase={:?})", st.phase),
+    );
+    fallos += comprobar(grande.exists(), "el archivo original NO se borro");
+    fallos += comprobar(
+        std::fs::metadata(&grande).unwrap().len() == 24 * 1024 * 1024,
+        "el original conserva su tamano",
+    );
+    fallos += comprobar(
+        !destino.join("grande.bin").exists(),
+        "no quedo un archivo a medias en el destino",
+    );
+    fallos += comprobar(
+        !hay_temporales(&destino),
+        "no quedaron temporales en el destino",
+    );
+    imprimir(fallos);
+    fallos
+}
+
+fn caso_origen_dentro_del_destino(base: &Path) -> u32 {
+    println!("\n-- Caso 5: PROTECCION (destino dentro del origen debe rechazarse) --");
+    let origen = base.join("c5_origen");
+    std::fs::create_dir_all(origen.join("sub")).unwrap();
+    std::fs::write(origen.join("x.txt"), b"hola").unwrap();
+
+    let s = Settings::default();
+    let res = plan::build(&[origen.clone()], &origen.join("sub"), &s, "test".to_string());
+    let mut fallos = 0;
+    fallos += comprobar(res.is_err(), "el analisis se rechaza con un error claro");
+    if let Err(e) = &res {
+        println!("      mensaje: {}", e);
+    }
+    imprimir(fallos);
+    fallos
+}
+
+fn caso_enlace_original(base: &Path) -> u32 {
+    println!("\n-- Caso 6: MOVER dejando la ruta original como enlace al disco nuevo --");
+    let origen = base.join("c6_origen");
+    let destino = base.join("c6_destino");
+    std::fs::create_dir_all(origen.join("juego").join("datos")).unwrap();
+    std::fs::write(
+        origen.join("juego").join("datos").join("nivel1.bin"),
+        vec![9u8; 5000],
+    )
+    .unwrap();
+    std::fs::create_dir_all(&destino).unwrap();
+
+    let mut s = Settings::default();
+    s.mode = Mode::Mover;
+    s.verify = Verify::Sha256;
+    s.conflict = Conflict::Sobrescribir;
+    s.force_copy = true; // simula que es otro disco
+    s.link_back = true; // la opcion nueva
+
+    let (plan, shared) = analizar(&origen.join("juego"), &destino, &s);
+    ejecutar(plan, s.clone(), shared.clone());
+
+    let enlace = origen.join("juego");
+    let real = destino.join("juego");
+    let mut fallos = 0;
+    let st = shared.snapshot();
+
+    fallos += comprobar(st.failed == 0, &format!("sin errores (failed={})", st.failed));
+    fallos += comprobar(
+        real.join("datos").join("nivel1.bin").exists(),
+        "los datos quedaron en el disco nuevo (destino/juego/datos/nivel1.bin)",
+    );
+    fallos += comprobar(
+        std::fs::symlink_metadata(&enlace).is_ok(),
+        "la ruta original vuelve a existir",
+    );
+    fallos += comprobar(
+        crate::link::es_enlace(&enlace),
+        "la ruta original es un enlace (junction), no una carpeta normal",
+    );
+    fallos += comprobar(
+        std::fs::read(enlace.join("datos").join("nivel1.bin"))
+            .map(|d| d.len() == 5000)
+            .unwrap_or(false),
+        "el archivo se lee por la ruta ORIGINAL (Windows resuelve el enlace)",
+    );
+    let escrito = std::fs::write(enlace.join("prueba.txt"), b"escrito por la ruta antigua");
+    fallos += comprobar(
+        escrito.is_ok()
+            && std::fs::read(real.join("prueba.txt"))
+                .map(|d| d == b"escrito por la ruta antigua")
+                .unwrap_or(false),
+        "escribir por la ruta original escribe en el disco nuevo",
+    );
+
+    // Quitar el enlace antes de borrar la carpeta de pruebas.
+    let _ = std::fs::remove_dir(&enlace);
+    if fallos > 0 {
+        println!("      --- registro del motor ---");
+        for l in &shared.snapshot().log {
+            println!("      [{}] {}", l.level.tag(), l.msg);
+        }
+        println!("      --- enlaces previstos en el plan ---");
+        println!("      (plan recalculado con los mismos ajustes)");
+        if let Ok(p2) = plan::build(
+            &[origen.join("juego")],
+            &destino,
+            &s,
+            "diagnostico".to_string(),
+        ) {
+            for l in &p2.links {
+                println!(
+                    "      {} -> {}  posible={} {}",
+                    l.source.display(),
+                    l.target.display(),
+                    l.posible(),
+                    l.motivo
+                );
+            }
+        }
+    }
+    imprimir(fallos);
+    fallos
+}
+
+fn caso_enlace_interno(base: &Path) -> u32 {
+    println!("\n-- Caso 7: carpeta con un enlace DENTRO (estilo Laravel storage:link) --");
+    let origen = base.join("c7_origen");
+    let proyecto = origen.join("proyecto");
+    let destino = base.join("c7_destino");
+
+    // backend\storage\app\public\archivo.txt  (destino real del enlace)
+    let almacen = proyecto
+        .join("backend")
+        .join("storage")
+        .join("app")
+        .join("public");
+    std::fs::create_dir_all(&almacen).unwrap();
+    std::fs::write(almacen.join("archivo.txt"), b"contenido almacenado").unwrap();
+    // backend\public\storage  -> junction al almacen
+    let publico = proyecto.join("backend").join("public");
+    std::fs::create_dir_all(&publico).unwrap();
+    let enlace_del_origen = publico.join("storage");
+    crate::link::crear_junction(&enlace_del_origen, &almacen)
+        .expect("el junction de prueba deberia crearse");
+    // frontend
+    std::fs::create_dir_all(proyecto.join("frontend")).unwrap();
+    std::fs::write(proyecto.join("frontend").join("index.html"), b"<html></html>").unwrap();
+    std::fs::create_dir_all(&destino).unwrap();
+
+    let mut s = Settings::default();
+    s.mode = Mode::Mover;
+    s.verify = Verify::Sha256;
+    s.conflict = Conflict::Sobrescribir;
+    s.force_copy = true;
+    s.link_back = true;
+
+    let (plan, shared) = analizar(&proyecto, &destino, &s);
+    ejecutar(plan, s.clone(), shared.clone());
+
+    let enlace_nuevo = destino
+        .join("proyecto")
+        .join("backend")
+        .join("public")
+        .join("storage");
+    let raiz_original = origen.join("proyecto");
+    let mut fallos = 0;
+
+    fallos += comprobar(
+        std::fs::read(almacen_destino(&destino).join("archivo.txt"))
+            .map(|d| d == b"contenido almacenado")
+            .unwrap_or(false),
+        "los datos reales llegaron al destino",
+    );
+    fallos += comprobar(
+        std::fs::symlink_metadata(&enlace_nuevo).is_ok(),
+        "el enlace que habia DENTRO del origen se recreo en el destino",
+    );
+    fallos += comprobar(
+        crate::link::es_junction(&enlace_nuevo),
+        "y sigue siendo un junction de directorio",
+    );
+    fallos += comprobar(
+        crate::link::destino_del_enlace(&enlace_nuevo)
+            .map(|d| {
+                let d = d.to_lowercase();
+                d.contains("c7_destino") && d.ends_with("public")
+            })
+            .unwrap_or(false),
+        "y apunta a la NUEVA ubicacion en el destino (reubicado, no al disco viejo)",
+    );
+    fallos += comprobar(
+        std::fs::read(enlace_nuevo.join("archivo.txt"))
+            .map(|d| d == b"contenido almacenado")
+            .unwrap_or(false),
+        "el archivo se lee a traves del enlace recreado",
+    );
+    fallos += comprobar(
+        crate::link::es_junction(&raiz_original),
+        "la ruta original es ahora un enlace al disco nuevo",
+    );
+    fallos += comprobar(
+        std::fs::read(
+            raiz_original
+                .join("backend")
+                .join("public")
+                .join("storage")
+                .join("archivo.txt"),
+        )
+        .map(|d| d == b"contenido almacenado")
+        .unwrap_or(false),
+        "se lee el archivo por la RUTA ORIGINAL, atravesando los dos enlaces",
+    );
+
+    let _ = std::fs::remove_dir(&raiz_original);
+    if fallos > 0 {
+        println!("      --- registro del motor ---");
+        for l in &shared.snapshot().log {
+            if l.level != crate::engine::Level::Info {
+                println!("      [{}] {}", l.level.tag(), l.msg);
+            }
+        }
+    }
+    imprimir(fallos);
+    fallos
+}
+
+fn almacen_destino(destino: &Path) -> std::path::PathBuf {
+    destino
+        .join("proyecto")
+        .join("backend")
+        .join("storage")
+        .join("app")
+        .join("public")
+}
+
+// ---------------------------------------------------------------------------
+// Utilidades
+// ---------------------------------------------------------------------------
+fn preparar(origen: &Path) {
+    std::fs::create_dir_all(origen.join("sub").join("deep")).unwrap();
+    std::fs::write(origen.join("a.txt"), vec![b'A'; 1500]).unwrap();
+    std::fs::write(origen.join("sub").join("b.bin"), vec![b'B'; 300 * 1024]).unwrap();
+    std::fs::write(origen.join("sub").join("deep").join("c.txt"), b"contenido profundo").unwrap();
+    // Este debe quedar fuera por el filtro de extensiones.
+    std::fs::write(origen.join("basura.tmp"), b"no me copies").unwrap();
+}
+
+fn analizar(origen: &Path, destino: &Path, s: &Settings) -> (plan::Plan, Arc<Shared>) {
+    let shared = Shared::new();
+    let p = plan::build(&[origen.to_path_buf()], destino, s, "selftest".to_string())
+        .expect("el analisis no deberia fallar");
+    (p, shared)
+}
+
+fn ejecutar(p: plan::Plan, s: Settings, shared: Arc<Shared>) {
+    engine::run_blocking(p, s, shared);
+}
+
+/// Mapa "ruta relativa -> sha256" de todos los archivos de un arbol.
+/// No cuenta los `.tmp`: los filtros por defecto los dejan fuera a proposito.
+fn huellas(dir: &Path) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    for e in walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if !e.file_type().is_file() {
+            continue;
+        }
+        let rel = e
+            .path()
+            .strip_prefix(dir)
+            .unwrap_or(e.path())
+            .to_string_lossy()
+            .to_lowercase();
+        if rel.contains("rustmovee-parcial") || rel.ends_with(".tmp") {
+            continue;
+        }
+        v.push((rel, sha256(e.path())));
+    }
+    v.sort();
+    v
+}
+
+fn sha256(p: &Path) -> String {
+    let mut f = std::fs::File::open(p).unwrap();
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h).unwrap();
+    format!("{:x}", h.finalize())
+}
+
+fn hay_temporales(dir: &Path) -> bool {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".rustmovee-parcial")
+        })
+}
+
+fn comprobar(ok: bool, texto: &str) -> u32 {
+    println!("   [{}] {}", if ok { "OK  " } else { "FALLO" }, texto);
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn imprimir(fallos: u32) {
+    if fallos == 0 {
+        println!("   -> caso superado");
+    } else {
+        println!("   -> {} comprobacion(es) fallida(s)", fallos);
+    }
+}

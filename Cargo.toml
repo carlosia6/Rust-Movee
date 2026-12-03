@@ -1,0 +1,46 @@
+[package]
+name = "rust-movee"
+version = "1.0.0"
+edition = "2021"
+description = "Rust-Movee: movedor de archivos entre discos para Windows, con interfaz grafica en Rust"
+authors = ["Carlos"]
+
+[[bin]]
+name = "RustMovee"
+path = "src/main.rs"
+
+[dependencies]
+# Icono de la ventana (se decodifica el PNG que acompana al .ico).
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Interfaz grafica inmediata (todo Rust, un solo .exe, sin WebView ni runtime extra).
+# Se activa el renderizador OpenGL (glow): el de por defecto (wgpu/Vulkan) provoca
+# un fallo en el controlador Vulkan de algunas graficas Intel (igvk64.dll).
+eframe = { version = "0.38", features = ["glow"] }
+egui = "0.38"
+# Dialogos nativos del sistema (selector de carpetas y de archivos).
+rfd = "0.18"
+# Configuracion persistente en JSON.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Recorrido recursivo de carpetas.
+walkdir = "2"
+# Verificacion por hash SHA-256.
+sha2 = "0.10"
+# Fechas y horas para el registro.
+chrono = "0.4"
+# Enviar el original a la Papelera de reciclaje en lugar de borrarlo.
+trash = "5"
+# Informacion de discos: letra, etiqueta, tipo y espacio libre.
+sysinfo = "0.40"
+# Abrir la carpeta de destino en el Explorador de Windows.
+open = "5"
+
+[build-dependencies]
+# Incrusta el icono y la version en el .exe de Windows.
+winres = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
