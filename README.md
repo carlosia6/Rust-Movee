@@ -17,7 +17,7 @@
 
 Un solo `.exe`. Nada que instalar: ni .NET, ni WebView, ni Java.
 
-![versión](https://img.shields.io/badge/versi%C3%B3n-1.1.0-3b82f6)
+![versión](https://img.shields.io/badge/versi%C3%B3n-1.1.1-3b82f6)
 ![plataforma](https://img.shields.io/badge/Windows-10%20%7C%2011%20(x64)-2f74c0)
 ![licencia](https://img.shields.io/badge/licencia-MIT-22c55e)
 ![rust](https://img.shields.io/badge/Rust-1.99-dea584)
@@ -86,6 +86,9 @@ su estado, los choques de nombres y los avisos. Cuando todo te cuadre, pulsa **I
   (comprobándolos otra vez) y después quita del destino las carpetas que se crearon, dejando el
   destino como estaba. Antes de hacerlo te dice cuántos archivos va a devolver y qué carpetas va a
   quitar.
+- Si el movimiento dejó la ruta original **como enlace**, primero se quita el enlace (solo si apunta
+  a ese destino) y después se devuelven los archivos. Si aun así no se puede, sale una ventana
+  explicando el motivo.
 
 > Ejemplo: movías `C:\xampp\htdocs\proyecto` a `D:\proyectos` y a mitad falló un archivo por
 > permisos. La carpeta sigue en la lista, y con **Volver atrás** los archivos que ya estaban en D:
@@ -270,14 +273,15 @@ copy .cargo-target\release\RustMovee.exe dist\RustMovee.exe
 
 ```powershell
 cargo test                          # 20 pruebas unitarias (formato, rutas, filtros, enlaces, textos)
-.\dist\RustMovee.exe --self-test    # 8 casos de extremo a extremo sobre archivos de verdad
+.\dist\RustMovee.exe --self-test    # 9 casos de extremo a extremo sobre archivos de verdad
 ```
 
 `--self-test` crea archivos temporales, los mueve de verdad y comprueba: mover entre discos con
 SHA-256, copiar con choque de nombres, simulación, cancelación a mitad (sin restos ni pérdida del
 original), la protección contra destino dentro del origen, el **enlace de la ruta original** (se lee y
 se escribe a través de él), los **enlaces que había dentro** de una carpeta tipo Laravel y la
-**vuelta atrás** (devuelve los archivos al origen y borra la carpeta creada en el destino).
+**vuelta atrás** (devuelve los archivos al origen y borra la carpeta creada en el destino, incluso
+si la ruta original había quedado como enlace).
 
 Las pruebas de enlaces comparan además el bloque que escribe la app con el que escribe el propio
 Windows (`mklink /J`), byte a byte.

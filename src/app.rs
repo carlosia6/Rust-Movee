@@ -88,6 +88,8 @@ pub struct App {
     confirmar_deshacer: bool,
     /// Datos de la vuelta atras en marcha.
     vuelta: Option<VueltaInfo>,
+    /// Mensaje que hay que ensenar en una ventana (para que un fallo no se pierda).
+    aviso_volver: Option<String>,
 }
 
 impl App {
@@ -140,6 +142,7 @@ impl App {
             trabajo: Trabajo::Ninguno,
             confirmar_deshacer: false,
             vuelta: None,
+            aviso_volver: None,
         };
         // Si origen y destino estan en discos distintos, avisamos desde el principio.
         app.auto_analyze_if_due(true);
@@ -284,6 +287,7 @@ impl App {
         // Un movimiento nuevo invalida la vuelta atras del anterior.
         self.ultima = None;
         self.vuelta = None;
+        self.aviso_volver = None;
         let statuses: Vec<EntryStatus> = plan.entries.iter().map(|e| e.status.clone()).collect();
         self.shared.reset(plan.files_to_do(), plan.bytes_to_do(), statuses);
         self.shared.set_phase(Phase::Ejecutando);
@@ -1689,13 +1693,47 @@ impl App {
     /// Lanza la vuelta atras del ultimo movimiento.
     fn hacer_deshacer(&mut self) {
         let Some(u) = self.ultima.take() else { return };
+
+        // Solo tiene sentido si los archivos siguen en el destino.
+        let hay_datos = u
+            .plan
+            .entries
+            .iter()
+            .zip(u.statuses.iter())
+            .any(|(e, s)| {
+                *s == EntryStatus::Hecho && std::fs::symlink_metadata(&e.target).is_ok()
+            });
+        if !hay_datos {
+            let m = "No hay nada que devolver: los archivos ya no estan en el destino."
+                .to_string();
+            self.status = m.clone();
+            self.aviso_volver = Some(m);
+            self.ultima = Some(u);
+            return;
+        }
+
+        // Si el movimiento dejo la ruta original como enlace, hay que quitarlo antes:
+        // mientras exista, "en el origen ya hay algo" y no se puede devolver nada.
+        let enlaces = plan::quitar_enlaces_de_la_ruta_original(&u.plan);
+        if enlaces > 0 {
+            self.shared.log(
+                crate::engine::Level::Info,
+                format!(
+                    "Quitados {} enlace(s) de la ruta original para poder devolver los archivos.",
+                    enlaces
+                ),
+            );
+        }
+
         let (entradas, avisos) = plan::plan_de_vuelta(&u.plan, &u.statuses);
         if entradas.is_empty() {
-            self.status = if avisos.is_empty() {
+            let m = if avisos.is_empty() {
                 "No hay nada que devolver.".to_string()
             } else {
-                format!("No se puede volver atras: {}", avisos.join(" | "))
+                format!("No se pudo volver atras:\\n\\n{}", avisos.join("\\n"))
             };
+            self.status = m.replace('\n', " ");
+            self.aviso_volver = Some(m);
             self.ultima = Some(u);
             return;
         }
@@ -1742,6 +1780,36 @@ impl App {
         self.trabajo = Trabajo::Deshacer;
         self.worker = Some(engine::spawn(p, s, Arc::clone(&self.shared)));
         self.status = "Devolviendo los archivos a su sitio original...".to_string();
+    }
+
+    /// Ventana que explica por que no se pudo volver atras.
+    fn ui_aviso(&mut self, ui: &mut egui::Ui) {
+        let Some(texto) = self.aviso_volver.clone() else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let mut cerrar = false;
+        egui::Window::new("No se pudo volver atras")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(&ctx, |ui| {
+                ui.set_max_width(620.0);
+                ui.label(
+                    egui::RichText::new("No se pudo deshacer el movimiento.").strong(),
+                );
+                ui.add_space(6.0);
+                for linea in texto.lines() {
+                    ui.label(linea);
+                }
+                ui.add_space(10.0);
+                if ui.button("Entendido").clicked() {
+                    cerrar = true;
+                }
+            });
+        if cerrar {
+            self.aviso_volver = None;
+        }
     }
 
     /// Ventana para confirmar que se quiere volver atras.
@@ -1963,6 +2031,7 @@ impl eframe::App for App {
         self.ui_help(ui);
         self.ui_admin(ui);
         self.ui_deshacer(ui);
+        self.ui_aviso(ui);
 
         if self.shared.snapshot().phase.running() || self.scanning {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));

@@ -16,8 +16,8 @@ fn main() {
             "FileDescription",
             "Rust-Movee - mover archivos entre discos",
         );
-        recurso.set("FileVersion", "1.1.0.0");
-        recurso.set("ProductVersion", "1.1.0.0");
+        recurso.set("FileVersion", "1.1.1.0");
+        recurso.set("ProductVersion", "1.1.1.0");
         recurso.set("LegalCopyright", "MIT");
         recurso.set("OriginalFilename", "RustMovee.exe");
         if let Err(e) = recurso.compile() {

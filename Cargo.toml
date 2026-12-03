@@ -1,6 +1,6 @@
 [package]
 name = "rust-movee"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "Rust-Movee: movedor de archivos entre discos para Windows, con interfaz grafica en Rust"
 authors = ["Carlos"]

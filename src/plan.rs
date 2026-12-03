@@ -758,6 +758,29 @@ pub fn plan_de_vuelta(plan: &Plan, statuses: &[EntryStatus]) -> (Vec<Entry>, Vec
     (entradas, avisos)
 }
 
+/// Quita los enlaces (junctions) que el movimiento dejo en la ruta original.
+///
+/// Hay que quitarlos ANTES de devolver los archivos: mientras existan, la ruta
+/// original "ya tiene algo" y no se podria escribir ahi. Solo se quitan enlaces que
+/// apunten exactamente al destino de este movimiento.
+pub fn quitar_enlaces_de_la_ruta_original(plan: &Plan) -> usize {
+    let mut quitados = 0;
+    for l in &plan.links {
+        if !l.posible() || !crate::link::es_enlace(&l.source) {
+            continue;
+        }
+        let apunta_bien = crate::link::destino_del_enlace(&l.source)
+            .map(|d| {
+                crate::disk::normalize(&PathBuf::from(d)) == crate::disk::normalize(&l.target)
+            })
+            .unwrap_or(false);
+        if apunta_bien && std::fs::remove_dir(&l.source).is_ok() {
+            quitados += 1;
+        }
+    }
+    quitados
+}
+
 /// Carpetas del destino que pueden quedar vacias al devolver los archivos (de la mas
 /// profunda a la menos, para poder quitarlas en orden).
 pub fn carpetas_del_destino(entradas: &[Entry], plan: &Plan) -> Vec<PathBuf> {

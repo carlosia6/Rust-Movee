@@ -35,6 +35,7 @@ pub fn run() -> i32 {
     fallos += caso_enlace_original(&base);
     fallos += caso_enlace_interno(&base);
     fallos += caso_volver_atras(&base);
+    fallos += caso_volver_atras_con_enlace(&base);
 
     let _ = std::fs::remove_dir_all(&base);
 
@@ -492,6 +493,82 @@ fn caso_volver_atras(base: &Path) -> u32 {
         "el destino se quedo limpio (sin los archivos ni las subcarpetas)",
     );
     fallos += comprobar(!destino.exists(), "y la carpeta que creamos en el destino se quito");
+
+    imprimir(fallos);
+    fallos
+}
+fn caso_volver_atras_con_enlace(base: &Path) -> u32 {
+    println!("\n-- Caso 9: VOLVER ATRAS cuando la ruta original quedo como enlace --");
+    let origen = base.join("c9_origen");
+    let destino = base.join("c9_destino");
+    std::fs::create_dir_all(origen.join("juego")).unwrap();
+    std::fs::write(origen.join("juego").join("dato.txt"), b"contenido").unwrap();
+
+    let mut s = Settings::default();
+    s.mode = Mode::Mover;
+    s.verify = Verify::Sha256;
+    s.conflict = Conflict::Sobrescribir;
+    s.force_copy = true;
+    s.link_back = true; // se deja enlace en la ruta original (el caso del fallo)
+
+    let (plan, shared) = analizar(&origen.join("juego"), &destino, &s);
+    ejecutar(plan.clone(), s.clone(), shared.clone());
+
+    let enlace = origen.join("juego");
+    let real = destino.join("juego");
+    let mut fallos = 0;
+    let st = shared.snapshot();
+    fallos += comprobar(st.failed == 0, "el movimiento salio bien");
+    fallos += comprobar(
+        crate::link::es_enlace(&enlace),
+        "la ruta original quedo como enlace al disco nuevo",
+    );
+    fallos += comprobar(real.join("dato.txt").exists(), "los datos estan en el destino");
+
+    let statuses = shared.status.read().unwrap().clone();
+
+    // 1) Tal cual estaba antes del arreglo: con el enlace puesto no habia nada que devolver.
+    let (sin_quitar, avisos_sin) = plan::plan_de_vuelta(&plan, &statuses);
+    fallos += comprobar(
+        sin_quitar.is_empty(),
+        &format!(
+            "con el enlace puesto no se puede devolver nada ({} avisos) <- el fallo original",
+            avisos_sin.len()
+        ),
+    );
+
+    // 2) Quitando el enlace (lo que ahora hace el boton), si se puede.
+    let quitados = plan::quitar_enlaces_de_la_ruta_original(&plan);
+    fallos += comprobar(quitados == 1, "se quito el enlace de la ruta original");
+    fallos += comprobar(!enlace.exists(), "la ruta original ya no existe");
+
+    let (entradas, avisos) = plan::plan_de_vuelta(&plan, &statuses);
+    fallos += comprobar(
+        entradas.len() == 1 && avisos.is_empty(),
+        &format!("ahora si hay 1 archivo que devolver ({} avisos)", avisos.len()),
+    );
+
+    // 3) La vuelta atras de verdad.
+    let mut vuelta = plan::Plan::default();
+    vuelta.dest_root = destino.clone();
+    vuelta.bases = plan.bases.clone();
+    vuelta.bases_nuevas = plan.bases_nuevas.clone();
+    vuelta.destino_raiz_nuevo = plan.destino_raiz_nuevo;
+    vuelta.total_files = entradas.len() as u64;
+    vuelta.total_bytes = entradas.iter().map(|e| e.size).sum();
+    vuelta.dirs = plan::carpetas_del_destino(&entradas, &plan);
+    vuelta.entries = entradas;
+
+    let sv = Shared::new();
+    ejecutar(vuelta, s.clone(), sv.clone());
+
+    fallos += comprobar(sv.snapshot().failed == 0, "la vuelta atras salio bien");
+    fallos += comprobar(
+        enlace.join("dato.txt").exists(),
+        "el archivo volvio a su ruta original (ya como carpeta de verdad)",
+    );
+    fallos += comprobar(!crate::link::es_enlace(&enlace), "y la ruta original ya no es un enlace");
+    fallos += comprobar(!real.exists(), "la carpeta nueva del destino se quito");
 
     imprimir(fallos);
     fallos
